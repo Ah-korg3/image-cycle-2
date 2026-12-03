@@ -21,6 +21,7 @@
   }
   *, *::before, *::after { box-sizing: border-box; }
   html, body { margin: 0; }
+  * { touch-action: pan-y pinch-zoom; }
   body {
     background: var(--bg); color: var(--ink);
     font: 16px/1.5 "Segoe UI", system-ui, -apple-system, sans-serif;
@@ -230,22 +231,26 @@
   urlIn.addEventListener('keydown', e => { if (e.key === 'Enter') nextBtn.click(); });
 
   // Swipe left = next, swipe right = previous
-  let tx = 0, ty = 0, tt = 0, tracking = false;
+  let tx = 0, ty = 0, tracking = false;
+  const isSwipe = (dx, dy) => Math.abs(dx) >= 50 && Math.abs(dx) > Math.abs(dy) * 1.5;
   document.addEventListener('touchstart', e => {
-    tracking = e.touches.length === 1 && !e.target.closest('input, button');
-    if (tracking) { tx = e.touches[0].clientX; ty = e.touches[0].clientY; tt = Date.now(); }
+    const el = e.target.nodeType === 1 ? e.target : e.target.parentElement;
+    tracking = e.touches.length === 1 && !(el && el.closest('input, button'));
+    if (tracking) { tx = e.touches[0].clientX; ty = e.touches[0].clientY; }
   }, { passive: true });
-  document.addEventListener('touchcancel', () => { tracking = false; }, { passive: true });
-  document.addEventListener('touchend', e => {
-    if (!tracking) return;
-    tracking = false;
-    if (busy) return;
-    const t = e.changedTouches[0];
+  // Fire as soon as the finger has moved far enough sideways, so it doesn't
+  // depend on the browser delivering touchend.
+  document.addEventListener('touchmove', e => {
+    if (!tracking || busy) return;
+    const t = e.touches[0];
     const dx = t.clientX - tx, dy = t.clientY - ty;
-    if (Date.now() - tt > 700 || Math.abs(dx) < 60 || Math.abs(dx) < Math.abs(dy) * 1.5) return;
+    if (!isSwipe(dx, dy)) return;
+    tracking = false;
     if (dx < 0) nextBtn.click();
     else if (!prevBtn.disabled) prevBtn.click();
   }, { passive: true });
+  document.addEventListener('touchend', () => { tracking = false; }, { passive: true });
+  document.addEventListener('touchcancel', () => { tracking = false; }, { passive: true });
 })();
 </script>
 </body>
