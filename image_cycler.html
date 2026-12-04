@@ -102,16 +102,35 @@
   const nextBtn = $('next'), prevBtn = $('prev');
   const statusEl = $('status'), stage = $('stage'), skippedEl = $('skipped');
 
-  let template = null;   // { before, after, width }
-  let current = null;    // { n, url }
-  let nextN = 1;
+  const LOOKAHEAD = 10;     // images to keep loaded ahead of the current one
+  const BACK_LOOKAHEAD = 10; // images to keep loaded behind the current one
+  const MAX_INFLIGHT = 6;   // simultaneous image requests
+  const KEEP_BEHIND = 30;   // loaded images kept behind the current one
+  const CANCEL = Symbol('cancel');
+
+  let template = null;      // { before, after, width }
+  let current = null;       // { n, url }
+  let startNum = 0;
+  let cache = new Map();    // n -> { state: 'loading'|'ok'|'miss', img, p }
+  let known = new Map();    // n -> true (exists) / false (null); kept for the current URL only
+  let urlGen = 0;           // bumped when the URL changes, so stale loads can't write into `known`
+  let gen = 0;              // bumped on reset so stale loads are ignored
+  let inflight = 0;
+  let nextToLoad = 0;       // next number the preloader will request
+  let scanPos = 0;          // first number not yet counted for the miss run
+  let missRun = 0, runStart = 0;
+  let halted = false;       // preloading stopped after a run of misses
+  let haltAt = null, haltStart = 0;
+  let atEnd = false;        // user has been told about the run of misses
   let skipped = [];
   let busy = false;
-  let token = null;      // { cancelled, cancel() } for the running search
+  let token = null;
   let lastUrl = '';
   let lastStart = startIn.value;
 
+  const limitN = () => Math.max(1, parseInt(missIn.value, 10) || 10);
   const pad = n => String(n).padStart(template.width, '0');
+  const build = n => template.before + pad(n) + template.after;
 
   const setStatus = (msg, warn = false) => {
     statusEl.textContent = msg;
@@ -125,16 +144,11 @@
     return { before: s.slice(0, m.index), after: s.slice(m.index + m[0].length), width: m[0].length };
   }
 
-  const build = n => template.before + pad(n) + template.after;
-
-  function probe(url, tk) {
-    return new Promise(resolve => {
-      const img = new Image();
-      img.onload = () => resolve(img);
-      img.onerror = () => resolve(null);
-      tk.onCancel = () => { img.onload = img.onerror = null; img.src = ''; resolve('cancelled'); };
-      img.src = url;
-    });
+  function newToken() {
+    let cancel;
+    const cancelP = new Promise(r => { cancel = () => r(CANCEL); });
+    token = { cancel, cancelP };
+    return token;
   }
 
   function setBusy(on) {
@@ -145,60 +159,198 @@
     prevBtn.disabled = on || !current || current.n <= 0;
   }
 
-  function show(img, n, url) {
-    stage.innerHTML = '';
-    img.alt = 'Image ' + n;
-    stage.appendChild(img);
-    current = { n, url };
-    setStatus('#' + pad(n) + '  ' + url);
-  }
-
   function renderSkipped() {
     skippedEl.textContent = skipped.length
       ? 'Missing: ' + skipped.map(pad).join(', ')
       : '';
   }
 
-  // Load the first existing image at/after (dir > 0) or at/before (dir < 0) n.
-  async function seek(n, dir) {
-    const limit = Math.max(1, parseInt(missIn.value, 10) || 10);
-    const tk = { cancelled: false, onCancel: null, cancel() { this.cancelled = true; if (this.onCancel) this.onCancel(); } };
-    token = tk;
+  // Count consecutive misses in order; halt preloading when the run reaches n.
+  function evaluate() {
+    if (halted) return;
+    for (;;) {
+      const e = cache.get(scanPos);
+      if (!e || e.state === 'loading') return;
+      if (e.state === 'miss') {
+        if (missRun === 0) runStart = scanPos;
+        missRun++;
+        if (missRun >= limitN()) { halted = true; haltAt = scanPos; haltStart = runStart; return; }
+      } else {
+        missRun = 0;
+      }
+      scanPos++;
+    }
+  }
+
+  function ensure(n) {
+    let e = cache.get(n);
+    if (e) return e.p;
+    if (n >= nextToLoad) nextToLoad = n + 1;
+    // A number already known to be null is never requested again.
+    if (known.get(n) === false) {
+      e = { state: 'miss', img: null, p: null };
+      e.p = Promise.resolve(e);
+      cache.set(n, e);
+      evaluate();
+      return e.p;
+    }
+    e = { state: 'loading', img: null, p: null };
+    cache.set(n, e);
+    inflight++;
+    const g = gen, ug = urlGen;
+    e.p = new Promise(res => {
+      const img = new Image();
+      const done = ok => {
+        if (ug === urlGen) known.set(n, ok);
+        if (g !== gen) { res(e); return; }
+        e.state = ok ? 'ok' : 'miss';
+        if (ok) e.img = img;
+        inflight--;
+        evaluate();
+        res(e);
+        pump();
+      };
+      img.onload = () => done(true);
+      img.onerror = () => done(false);
+      img.src = build(n);
+    });
+    return e.p;
+  }
+
+  function aheadCount() {
+    const base = current ? current.n : startNum - 1;
+    let c = 0;
+    for (const [k, e] of cache) if (k > base && e.state === 'ok') c++;
+    return c;
+  }
+
+  // Next number behind the current image that still needs loading, or null
+  // when enough are ready, a run of n misses was hit, or we reached 0.
+  function nextBack() {
+    if (!current) return null;
+    let ok = 0, run = 0;
+    for (let m = current.n - 1; m >= 0; m--) {
+      if (ok >= BACK_LOOKAHEAD || run >= limitN()) return null;
+      const e = cache.get(m);
+      if (!e) return m;
+      if (e.state === 'ok') { ok++; run = 0; }
+      else if (e.state === 'miss') run++;
+    }
+    return null;
+  }
+
+  // Keep loading ahead and behind (alternating) until enough images are ready
+  // or a run of misses is hit in that direction.
+  function pump() {
+    if (!template) return;
+    while (inflight < MAX_INFLIGHT) {
+      let started = false;
+      if (!halted && aheadCount() < LOOKAHEAD) { ensure(nextToLoad); started = true; }
+      if (inflight >= MAX_INFLIGHT) break;
+      const b = nextBack();
+      if (b !== null) { ensure(b); started = true; }
+      if (!started) break;
+    }
+  }
+
+  function show(img, n) {
+    stage.innerHTML = '';
+    img.alt = 'Image ' + n;
+    stage.appendChild(img);
+    current = { n, url: build(n) };
+    atEnd = false;
+    const keep = KEEP_BEHIND + limitN();
+    for (const k of cache.keys()) if (k < n - keep) cache.delete(k);
+    setStatus('#' + pad(n) + '  ' + build(n));
+    pump();
+  }
+
+  async function pushOn(tk) {
+    const a = haltAt + 1, b = haltAt + limitN();
+    const nums = [];
+    for (let k = a; k <= b; k++) nums.push(k);
+    setStatus('Trying #' + pad(a) + '–#' + pad(b) + '…');
+    nums.forEach(ensure);
+    for (const k of nums) {
+      const e = await Promise.race([ensure(k), tk.cancelP]);
+      if (e === CANCEL) {
+        setStatus('Stopped while trying #' + pad(a) + '–#' + pad(b) + '. Press Next image to try again.', true);
+        return;
+      }
+      if (e.state === 'ok') {
+        halted = false; haltAt = null; missRun = 0; scanPos = k;
+        evaluate();
+        show(e.img, k);
+        return;
+      }
+    }
+    haltAt = b; haltStart = a;
+    setStatus('Still nothing in #' + pad(a) + '–#' + pad(b) + '. Press Next image to try the next ' + limitN() + '.', true);
+  }
+
+  async function goNext() {
+    const tk = newToken();
     setBusy(true);
-    let misses = 0;
-
-    while (misses < limit && n >= 0) {
-      setStatus('Searching… #' + pad(n) + (misses ? '  (' + misses + ' missing so far)' : ''));
-      const res = await probe(build(n), tk);
-
-      if (tk.cancelled || res === 'cancelled') {
-        if (dir > 0) nextN = n;
-        setBusy(false);
-        renderSkipped();
-        setStatus('Stopped at #' + pad(n) + '. Press ' + (dir > 0 ? 'Next image' : 'Previous') + ' to continue.', true);
-        return false;
+    try {
+      let m = current ? current.n + 1 : startNum;
+      for (;;) {
+        if (halted && m > haltAt) {
+          if (!atEnd) {
+            atEnd = true;
+            setStatus('Reached ' + (haltAt - haltStart + 1) + ' missing images in a row (#' + pad(haltStart) + '–#' + pad(haltAt) + '). This is probably the end. Press Next image to try the next ' + limitN() + '.', true);
+          } else {
+            await pushOn(tk);
+          }
+          return;
+        }
+        const e = await Promise.race([ensure(m), tk.cancelP]);
+        if (e === CANCEL) {
+          setStatus('Stopped at #' + pad(m) + '. Press Next image to continue.', true);
+          return;
+        }
+        if (e.state === 'ok') { show(e.img, m); return; }
+        if (!skipped.includes(m)) skipped.push(m);
+        m++;
       }
-      if (res) {
-        show(res, n, build(n));
-        nextN = n + 1;
-        setBusy(false);
-        renderSkipped();
-        return true;
-      }
-      if (!skipped.includes(n)) skipped.push(n);
-      misses++;
-      n += dir;
+    } finally {
+      setBusy(false);
+      renderSkipped();
     }
+  }
 
-    if (dir > 0) nextN = n;
-    setBusy(false);
-    renderSkipped();
-    if (dir > 0) {
-      setStatus('Nothing found after ' + limit + ' misses in a row, so this is probably the end. Press Next image to keep trying from #' + pad(n) + '.', true);
-    } else {
+  async function goPrev() {
+    if (!current) return;
+    const tk = newToken();
+    setBusy(true);
+    try {
+      const limit = limitN();
+      let m = current.n - 1, misses = 0;
+      while (m >= 0 && misses < limit) {
+        const e = await Promise.race([ensure(m), tk.cancelP]);
+        if (e === CANCEL) { setStatus('Stopped at #' + pad(m) + '.', true); return; }
+        if (e.state === 'ok') { show(e.img, m); return; }
+        if (!skipped.includes(m)) skipped.push(m);
+        misses++; m--;
+      }
       setStatus('No earlier image found.', true);
+    } finally {
+      setBusy(false);
+      renderSkipped();
     }
-    return false;
+  }
+
+  function reset(start) {
+    gen++;
+    cache = new Map();
+    inflight = 0;
+    startNum = start; nextToLoad = start; scanPos = start;
+    missRun = 0; runStart = 0;
+    halted = false; haltAt = null; haltStart = 0;
+    atEnd = false;
+    current = null;
+    skipped = [];
+    stage.innerHTML = '';
+    skippedEl.textContent = '';
   }
 
   nextBtn.addEventListener('click', async () => {
@@ -213,20 +365,17 @@
       if (!t) { setStatus('The URL needs a run of # characters, like photo_####.jpg', true); return; }
       template = t;
       lastUrl = raw;
-      current = null; skipped = [];
-      stage.innerHTML = '';
+      urlGen++;
+      known = new Map();
     }
     if (urlChanged || startChanged) {
-      nextN = Math.max(0, parseInt(startIn.value, 10) || 0);
+      reset(Math.max(0, parseInt(startIn.value, 10) || 0));
       lastStart = startIn.value;
     }
-    await seek(nextN, 1);
+    await goNext();
   });
 
-  prevBtn.addEventListener('click', async () => {
-    if (busy || !current) return;
-    await seek(current.n - 1, -1);
-  });
+  prevBtn.addEventListener('click', () => { if (!busy) goPrev(); });
 
   urlIn.addEventListener('keydown', e => { if (e.key === 'Enter') nextBtn.click(); });
 
@@ -238,8 +387,6 @@
     tracking = e.touches.length === 1 && !(el && el.closest('input, button'));
     if (tracking) { tx = e.touches[0].clientX; ty = e.touches[0].clientY; }
   }, { passive: true });
-  // Fire as soon as the finger has moved far enough sideways, so it doesn't
-  // depend on the browser delivering touchend.
   document.addEventListener('touchmove', e => {
     if (!tracking || busy) return;
     const t = e.touches[0];
