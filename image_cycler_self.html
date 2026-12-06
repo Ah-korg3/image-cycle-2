@@ -115,6 +115,11 @@
   let cache = new Map();    // n -> { state: 'loading'|'ok'|'miss', img, p }
   let known = new Map();    // n -> true (exists) / false (null); kept for the current URL only
   let urlGen = 0;           // bumped when the URL changes, so stale loads can't write into `known`
+  let anyOk = false;        // has any image loaded normally for this URL?
+  let fallbackOff = false;  // the fetch fallback can't work for this URL
+  let diag = '';            // first explanation of why images failed to load
+  const note = m => { if (!diag) diag = m; };
+  const detail = () => (diag ? ' Details: ' + diag : '');
   let gen = 0;              // bumped on reset so stale loads are ignored
   let inflight = 0;
   let nextToLoad = 0;       // next number the preloader will request
@@ -200,23 +205,62 @@
     inflight++;
     const g = gen, ug = urlGen;
     e.p = new Promise(res => {
-      const img = new Image();
-      img.referrerPolicy = 'no-referrer';
-      const done = ok => {
+      const url = build(n);
+      const finish = (ok, imgEl) => {
         if (ug === urlGen) known.set(n, ok);
         if (g !== gen) { res(e); return; }
         e.state = ok ? 'ok' : 'miss';
-        if (ok) e.img = img;
+        if (ok) { e.img = imgEl; if (imgEl.src.startsWith('blob:')) e.objUrl = imgEl.src; }
         inflight--;
         evaluate();
         res(e);
         pump();
       };
-      img.onload = () => done(true);
-      img.onerror = () => done(false);
-      img.src = build(n);
+      const img = new Image();
+      img.referrerPolicy = 'no-referrer';
+      img.onload = () => { if (ug === urlGen) anyOk = true; finish(true, img); };
+      img.onerror = async () => {
+        // Only try the fallback while nothing has loaded normally yet.
+        if (anyOk || fallbackOff || ug !== urlGen) { finish(false); return; }
+        const im = await viaFetch(url);
+        if (im) finish(true, im); else finish(false);
+      };
+      img.src = url;
     });
     return e.p;
+  }
+
+  // Fallback: download the image with fetch and show the downloaded copy.
+  // Also records why the normal <img> load failed, for the status messages.
+  async function viaFetch(url) {
+    let r;
+    try {
+      r = await fetch(url, { mode: 'cors', credentials: 'omit', referrerPolicy: 'no-referrer' });
+    } catch (err) {
+      fallbackOff = true;
+      let reach;
+      try {
+        await fetch(url, { mode: 'no-cors', credentials: 'omit', referrerPolicy: 'no-referrer' });
+        reach = 'the server answered a plain request';
+      } catch (e2) {
+        reach = 'a plain request was blocked or failed too';
+      }
+      note('the image failed to load and the server does not allow reading it from this page (' + reach + ').');
+      return null;
+    }
+    const ct = r.headers.get('content-type') || 'no content type';
+    if (!r.ok) { note('server replied HTTP ' + r.status + ' (' + ct + ').'); return null; }
+    try {
+      const blob = await r.blob();
+      const u = URL.createObjectURL(blob);
+      const im = new Image();
+      await new Promise((ok, bad) => { im.onload = ok; im.onerror = bad; im.src = u; });
+      note('images load here only through the fallback download (' + ct + ').');
+      return im;
+    } catch (err) {
+      note('the server sent ' + ct + ' but the browser could not display it.');
+      return null;
+    }
   }
 
   function aheadCount() {
@@ -262,7 +306,9 @@
     current = { n, url: build(n) };
     atEnd = false;
     const keep = KEEP_BEHIND + limitN();
-    for (const k of cache.keys()) if (k < n - keep) cache.delete(k);
+    for (const [k, ce] of cache) {
+      if (k < n - keep) { if (ce.objUrl) URL.revokeObjectURL(ce.objUrl); cache.delete(k); }
+    }
     setStatus('#' + pad(n) + '  ' + build(n));
     pump();
   }
@@ -287,7 +333,7 @@
       }
     }
     haltAt = b; haltStart = a;
-    setStatus('Still nothing in #' + pad(a) + '–#' + pad(b) + '. Press Next image to try the next ' + limitN() + '.', true);
+    setStatus('Still nothing in #' + pad(a) + '–#' + pad(b) + '. Press Next image to try the next ' + limitN() + '.' + detail(), true);
   }
 
   async function goNext() {
@@ -299,7 +345,7 @@
         if (halted && m > haltAt) {
           if (!atEnd) {
             atEnd = true;
-            setStatus('Reached ' + (haltAt - haltStart + 1) + ' missing images in a row (#' + pad(haltStart) + '–#' + pad(haltAt) + '). This is probably the end. Press Next image to try the next ' + limitN() + '.', true);
+            setStatus('Reached ' + (haltAt - haltStart + 1) + ' missing images in a row (#' + pad(haltStart) + '–#' + pad(haltAt) + '). This is probably the end. Press Next image to try the next ' + limitN() + '.' + detail(), true);
           } else {
             await pushOn(tk);
           }
@@ -369,6 +415,7 @@
       lastUrl = raw;
       urlGen++;
       known = new Map();
+      anyOk = false; fallbackOff = false; diag = '';
     }
     if (urlChanged || startChanged) {
       reset(Math.max(0, parseInt(startIn.value, 10) || 0));
