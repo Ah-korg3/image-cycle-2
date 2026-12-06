@@ -78,6 +78,7 @@
 
   <div class="row controls">
     <label>Start at <input type="number" id="start" value="1" min="0" step="1"></label>
+    <label>Second # goes 1 to <input type="number" id="second" value="16" min="1" step="1"></label>
     <label>Stop after <input type="number" id="maxMiss" value="10" min="1" step="1"> misses in a row</label>
   </div>
 
@@ -99,7 +100,7 @@
 <script>
 (() => {
   const $ = id => document.getElementById(id);
-  const urlIn = $('url'), startIn = $('start'), missIn = $('maxMiss');
+  const urlIn = $('url'), startIn = $('start'), missIn = $('maxMiss'), secondIn = $('second');
   const nextBtn = $('next'), prevBtn = $('prev');
   const statusEl = $('status'), stage = $('stage'), skippedEl = $('skipped');
 
@@ -109,7 +110,8 @@
   const KEEP_BEHIND = 30;   // loaded images kept behind the current one
   const CANCEL = Symbol('cancel');
 
-  let template = null;      // { before, after, width }
+  let template = null;      // { before, w1, mid, w2, after }; w2 = 0 when the URL has one # run
+  let M = 1;                // how many second numbers per first number (1 when there is one # run)
   let current = null;       // { n, url }
   let startNum = 0;
   let cache = new Map();    // n -> { state: 'loading'|'ok'|'miss', img, p }
@@ -133,10 +135,19 @@
   let token = null;
   let lastUrl = '';
   let lastStart = startIn.value;
+  let lastSecond = secondIn.value;
 
   const limitN = () => Math.max(1, parseInt(missIn.value, 10) || 10);
-  const pad = n => String(n).padStart(template.width, '0');
-  const build = n => template.before + pad(n) + template.after;
+  const padTo = (x, w) => String(x).padStart(w, '0');
+  const lab = n => {
+    const a = Math.floor(n / M);
+    return template.w2 ? padTo(a, template.w1) + ' / ' + (n % M + 1) : padTo(a, template.w1);
+  };
+  const build = n => {
+    const t = template, a = Math.floor(n / M);
+    if (!t.w2) return t.before + padTo(a, t.w1) + t.after;
+    return t.before + padTo(a, t.w1) + t.mid + padTo(n % M + 1, t.w2) + t.after;
+  };
 
   const setStatus = (msg, warn = false) => {
     statusEl.textContent = msg;
@@ -144,10 +155,20 @@
   };
 
   function parseTemplate(raw) {
-    const s = raw.trim();
-    const m = s.match(/#+/);
-    if (!m) return null;
-    return { before: s.slice(0, m.index), after: s.slice(m.index + m[0].length), width: m[0].length };
+    const str = raw.trim();
+    const runs = [...str.matchAll(/#+/g)];
+    if (!runs.length) return null;
+    if (runs.length > 2) return 'many';
+    const [r1, r2] = runs;
+    const t = { before: str.slice(0, r1.index), w1: r1[0].length, mid: '', w2: 0, after: '' };
+    if (r2) {
+      t.mid = str.slice(r1.index + r1[0].length, r2.index);
+      t.w2 = r2[0].length;
+      t.after = str.slice(r2.index + r2[0].length);
+    } else {
+      t.after = str.slice(r1.index + r1[0].length);
+    }
+    return t;
   }
 
   function newToken() {
@@ -167,7 +188,7 @@
 
   function renderSkipped() {
     skippedEl.textContent = skipped.length
-      ? 'Missing: ' + skipped.map(pad).join(', ')
+      ? 'Missing: ' + skipped.map(lab).join(', ')
       : '';
   }
 
@@ -309,7 +330,7 @@
     for (const [k, ce] of cache) {
       if (k < n - keep) { if (ce.objUrl) URL.revokeObjectURL(ce.objUrl); cache.delete(k); }
     }
-    setStatus('#' + pad(n) + '  ' + build(n));
+    setStatus('#' + lab(n) + '  ' + build(n));
     pump();
   }
 
@@ -317,12 +338,12 @@
     const a = haltAt + 1, b = haltAt + limitN();
     const nums = [];
     for (let k = a; k <= b; k++) nums.push(k);
-    setStatus('Trying #' + pad(a) + '–#' + pad(b) + '…');
+    setStatus('Trying #' + lab(a) + '–#' + lab(b) + '…');
     nums.forEach(ensure);
     for (const k of nums) {
       const e = await Promise.race([ensure(k), tk.cancelP]);
       if (e === CANCEL) {
-        setStatus('Stopped while trying #' + pad(a) + '–#' + pad(b) + '. Press Next image to try again.', true);
+        setStatus('Stopped while trying #' + lab(a) + '–#' + lab(b) + '. Press Next image to try again.', true);
         return;
       }
       if (e.state === 'ok') {
@@ -333,7 +354,7 @@
       }
     }
     haltAt = b; haltStart = a;
-    setStatus('Still nothing in #' + pad(a) + '–#' + pad(b) + '. Press Next image to try the next ' + limitN() + '.' + detail(), true);
+    setStatus('Still nothing in #' + lab(a) + '–#' + lab(b) + '. Press Next image to try the next ' + limitN() + '.' + detail(), true);
   }
 
   async function goNext() {
@@ -345,7 +366,7 @@
         if (halted && m > haltAt) {
           if (!atEnd) {
             atEnd = true;
-            setStatus('Reached ' + (haltAt - haltStart + 1) + ' missing images in a row (#' + pad(haltStart) + '–#' + pad(haltAt) + '). This is probably the end. Press Next image to try the next ' + limitN() + '.' + detail(), true);
+            setStatus('Reached ' + (haltAt - haltStart + 1) + ' missing images in a row (#' + lab(haltStart) + '–#' + lab(haltAt) + '). This is probably the end. Press Next image to try the next ' + limitN() + '.' + detail(), true);
           } else {
             await pushOn(tk);
           }
@@ -353,7 +374,7 @@
         }
         const e = await Promise.race([ensure(m), tk.cancelP]);
         if (e === CANCEL) {
-          setStatus('Stopped at #' + pad(m) + '. Press Next image to continue.', true);
+          setStatus('Stopped at #' + lab(m) + '. Press Next image to continue.', true);
           return;
         }
         if (e.state === 'ok') { show(e.img, m); return; }
@@ -375,7 +396,7 @@
       let m = current.n - 1, misses = 0;
       while (m >= 0 && misses < limit) {
         const e = await Promise.race([ensure(m), tk.cancelP]);
-        if (e === CANCEL) { setStatus('Stopped at #' + pad(m) + '.', true); return; }
+        if (e === CANCEL) { setStatus('Stopped at #' + lab(m) + '.', true); return; }
         if (e.state === 'ok') { show(e.img, m); return; }
         if (!skipped.includes(m)) skipped.push(m);
         misses++; m--;
@@ -405,20 +426,23 @@
     if (busy) { token && token.cancel(); return; }
 
     const raw = urlIn.value.trim();
-    const urlChanged = raw !== lastUrl;
+    const urlChanged = raw !== lastUrl || secondIn.value !== lastSecond;
     const startChanged = startIn.value !== lastStart;
 
     if (urlChanged) {
       const t = parseTemplate(raw);
       if (!t) { setStatus('The URL needs a run of # characters, like photo_####.jpg', true); return; }
+      if (t === 'many') { setStatus('The URL can have at most two runs of # characters.', true); return; }
       template = t;
+      M = t.w2 ? Math.max(1, parseInt(secondIn.value, 10) || 16) : 1;
       lastUrl = raw;
+      lastSecond = secondIn.value;
       urlGen++;
       known = new Map();
       anyOk = false; fallbackOff = false; diag = '';
     }
     if (urlChanged || startChanged) {
-      reset(Math.max(0, parseInt(startIn.value, 10) || 0));
+      reset(Math.max(0, parseInt(startIn.value, 10) || 0) * M);
       lastStart = startIn.value;
     }
     await goNext();
